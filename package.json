@@ -1,0 +1,20 @@
+{
+  "name": "gu1madara-tv",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@tursodatabase/serverless": "^1.4.1",
+    "dotenv": "^18.0.9",
+    "express": "^5.3.0",
+    "stremio-addon-sdk": "^1.6.10"
+  }
+}
