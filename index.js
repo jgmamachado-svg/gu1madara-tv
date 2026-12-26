@@ -126,6 +126,18 @@ for (const nome of NOMES) {
   }
 }
 const GRUPOS = [...gruposSet].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+const GRUPOS_POR_SERVIDOR = {};
+for (const nome of NOMES) {
+  const set = new Set();
+  for (const canal of canais) for (const g of canal.grupos) if (g.fonte === nome) set.add(g.grupo);
+  GRUPOS_POR_SERVIDOR[nome] = [...set].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+}
+function catalogoServidor(nome) {
+  return { type: 'tv', id: 'canais-' + nome.toLowerCase(), name: 'TV ao vivo • ' + nome,
+    extra: [{ name: 'search', isRequired: false },
+      { name: 'genre', isRequired: false, options: GRUPOS_POR_SERVIDOR[nome] },
+      { name: 'skip', isRequired: false }] };
+}
 const porId = new Map(canais.map(c => [c.id, c]));
 console.log('Canais mesclados:', canais.length, contagemFontes, 'grupos:', GRUPOS.length);
 
@@ -192,24 +204,13 @@ function variantesStream(nomeFonte, id) {
 
 const manifest = {
   id: 'com.gu1madara.tv',
-  version: '2.0.2',
+  version: '2.0.3',
   name: 'Gu1MaDara TV',
   logo: 'https://raw.githubusercontent.com/jgmamachado-svg/gu1madara-tv/refs/heads/main/3691b3fb-b337-41f9-9780-513012a5f135.png',
   description: 'Canais de televisão ao vivo Gu1MaDara, nos servidores GREEN, ATMOS e INFINITY.',
   resources: ['catalog', 'meta', 'stream'],
   types: ['tv'],
-  catalogs: [
-    {
-      type: 'tv',
-      id: 'canais',
-      name: 'TV ao vivo',
-      extra: [
-        { name: 'search', isRequired: false },
-        { name: 'genre', isRequired: false, options: GRUPOS },
-        { name: 'skip', isRequired: false }
-      ]
-    }
-  ],
+  catalogs: [catalogoServidor('ATMOS'), catalogoServidor('GREEN'), catalogoServidor('INFINITY')],
   idPrefixes: [PREFIXO],
   behaviorHints: { configurable: false, configurationRequired: false }
 };
@@ -235,11 +236,12 @@ builder.defineCatalogHandler(async (args) => {
     const extra = args.extra || {};
     const busca = extra.search ? normalizar(extra.search).replace(/ /g, '') : '';
     const skip = Math.max(0, Number(extra.skip) || 0);
+    const servidorCatalogo = String(args.id || '').replace('canais-', '').toUpperCase();
     const lista = [];
     for (const canal of canais) {
-      if (!fontesVisiveis(canal).length) continue;
+      if (!fontesVisiveis(canal).some(f => f[0] === servidorCatalogo)) continue;
       if (extra.genre) {
-        const ok = canal.grupos.some(g => g.grupo === extra.genre &&
+        const ok = canal.grupos.some(g => g.grupo === extra.genre && g.fonte === servidorCatalogo &&
           (!ehSoFonte() || g.fonte === configPessoal().servidor));
         if (!ok) continue;
       }
@@ -326,7 +328,8 @@ app.use((req, res, next) => {
     const rotuloTier = cfg.tier === 'comum' ? 'Comum'
       : cfg.tier === 'plus' ? 'Plus'
       : cfg.tier === 'elite-prime' ? 'Elite Prime' : 'Prime';
-    return res.json({ ...manifest, id: manifest.id + '.pessoal', name: manifest.name + ' • ' + rotuloTier,
+    const servidoresCatalogo = cfg.tier === 'comum' || cfg.tier === 'plus' ? [cfg.servidor] : ['ATMOS', 'GREEN', 'INFINITY'];
+    return res.json({ ...manifest, catalogs: servidoresCatalogo.map(catalogoServidor), id: manifest.id + '.pessoal', name: manifest.name + ' • ' + rotuloTier,
       description: cfg.tier === 'elite-prime'
         ? 'Canais ao vivo Gu1MaDara Elite Prime: fontes próprias ATMOS, GREEN e INFINITY, com seus logins nos três servidores, sem bônus compartilhado.'
         : cfg.tier === 'prime'
