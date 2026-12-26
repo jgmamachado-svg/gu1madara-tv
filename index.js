@@ -68,7 +68,8 @@ function decodificarPessoal(codigo) {
       const principalBruto = String(dados.s || '').toUpperCase();
       const servidor = NOMES.includes(principalBruto) ? principalBruto : 'ATMOS';
       return { servidor, login: logins[servidor].login, senha: logins[servidor].senha,
-        tier: 'elite-prime', logins };
+        tier: 'elite-prime', logins, web: dados.web === 1 || dados.web === true || dados.web === '1',
+        cid: Number(dados.cid) || null };
     }
     if (Number(dados.v) === 2 || tierBruto === 'elite-prime') return null;
     const servidor = String(dados.s || '').toUpperCase();
@@ -79,7 +80,8 @@ function decodificarPessoal(codigo) {
     if (!tierBruto || tierBruto === 'prime') tier = 'prime';
     else if (tierBruto === 'comum' || tierBruto === 'plus') tier = tierBruto;
     else return null;
-    return { servidor, login, senha, tier, logins: { [servidor]: { login, senha } } };
+    return { servidor, login, senha, tier, logins: { [servidor]: { login, senha } },
+      web: dados.web === 1 || dados.web === true || dados.web === '1', cid: Number(dados.cid) || null };
   } catch { return null; }
 }
 function configPessoal() { return contextoPessoal.getStore() || null; }
@@ -90,6 +92,115 @@ function loginProprio(nomeFonte) {
   return cfg.servidor === nomeFonte ? { login: cfg.login, senha: cfg.senha } : null;
 }
 function ehSoFonte() { const cfg = configPessoal(); return !!(cfg && (cfg.tier === 'comum' || cfg.tier === 'plus')); }
+// ---- Máscara web (piloto removível, 26/12/2026) ----
+// Só link pessoal com web:1 (o app Addons gera só para Karol e vini
+// #2 no piloto). Stream sai pelo próprio addon (HTTPS + CORS), que
+// busca no servidor de origem e repassa (Range p/ filme/série,
+// reescrita de segmentos p/ HLS ao vivo). Resolve http/CORS do
+// navegador; NÃO converte codec (HEVC/AC3/mkv/ts continuam sem tocar
+// na web). Remover = gerar link sem web:1 (proxy responde 404).
+// URL do proxy é assinada com chave derivada das variáveis do Render
+// (valor nunca exposto): sem assinatura válida não busca nada, então
+// não vira proxy aberto.
+const cryptoMascara = require('node:crypto');
+const httpMascara = require('node:http');
+const httpsMascara = require('node:https');
+function chaveMascara() {
+  const segredo = [process.env.M3U_URL, process.env.M3U_URL_ATMOS, process.env.M3U_URL_INFINITY]
+    .filter(Boolean).join('|');
+  return segredo ? cryptoMascara.createHash('sha256').update(segredo).digest() : null;
+}
+function assinarMascara(alvo) {
+  const chave = chaveMascara();
+  if (!chave) return '';
+  return cryptoMascara.createHmac('sha256', chave).update(String(alvo)).digest('base64url').slice(0, 32);
+}
+function urlMascarada(urlOriginal) {
+  const cfg = configPessoal();
+  if (!cfg || !cfg.web || !cfg.codigo || !cfg.origem || !urlOriginal) return urlOriginal;
+  let nome = 'video.mp4';
+  try { nome = decodeURIComponent(new URL(urlOriginal).pathname.split('/').pop() || nome); } catch {}
+  nome = nome.replace(/[^\w.\-]+/g, '_').slice(-80) || 'video.mp4';
+  const u = Buffer.from(String(urlOriginal), 'utf8').toString('base64url');
+  return cfg.origem + '/p/' + cfg.codigo + '/proxy/' + encodeURIComponent(nome) +
+    '?u=' + u + '&s=' + assinarMascara(urlOriginal);
+}
+function urlProxyAssinada(cfg, alvo) {
+  let nome = 'segmento.ts';
+  try { nome = decodeURIComponent(new URL(alvo).pathname.split('/').pop() || nome); } catch {}
+  nome = nome.replace(/[^\w.\-]+/g, '_').slice(-80) || 'segmento.ts';
+  const u = Buffer.from(String(alvo), 'utf8').toString('base64url');
+  return cfg.origem + '/p/' + cfg.codigo + '/proxy/' + encodeURIComponent(nome) +
+    '?u=' + u + '&s=' + assinarMascara(alvo);
+}
+function reescreverM3u8(texto, urlFinal, cfg) {
+  return texto.split(/\r?\n/).map(linha => {
+    const limpa = linha.trim();
+    if (!limpa) return linha;
+    if (limpa.startsWith('#')) {
+      return linha.replace(/URI="([^"]+)"/g, (_m, uri) => {
+        try { return 'URI="' + urlProxyAssinada(cfg, new URL(uri, urlFinal).href) + '"'; }
+        catch { return _m; }
+      });
+    }
+    try { return urlProxyAssinada(cfg, new URL(limpa, urlFinal).href); } catch { return linha; }
+  }).join('\n');
+}
+function servirMascara(req, res, cfg, resto) {
+  let alvo = '';
+  try {
+    const consulta = new URLSearchParams(String(resto).split('?')[1] || '');
+    alvo = Buffer.from(String(consulta.get('u') || ''), 'base64url').toString('utf8');
+    const assinatura = String(consulta.get('s') || '');
+    const esperada = assinarMascara(alvo);
+    const ok = esperada && assinatura.length === esperada.length &&
+      cryptoMascara.timingSafeEqual(Buffer.from(assinatura), Buffer.from(esperada));
+    const url = new URL(alvo);
+    if (!ok || !/^https?:$/.test(url.protocol)) throw new Error('assinatura inválida');
+  } catch { return res.status(404).json({ err: 'máscara web inválida' }); }
+  const buscar = (urlAtual, redirecionamentos) => {
+    const lib = urlAtual.startsWith('https:') ? httpsMascara : httpMascara;
+    const cabecalhos = { 'User-Agent': req.headers['user-agent'] || 'Mozilla/5.0', Accept: '*/*' };
+    if (req.headers.range) cabecalhos.Range = req.headers.range;
+    const pedido = lib.get(urlAtual, { headers: cabecalhos }, resposta => {
+      const status = resposta.statusCode || 502;
+      if ([301, 302, 303, 307, 308].includes(status) && resposta.headers.location && redirecionamentos < 5) {
+        resposta.resume();
+        let proxima;
+        try { proxima = new URL(resposta.headers.location, urlAtual).href; } catch { proxima = ''; }
+        if (proxima) return buscar(proxima, redirecionamentos + 1);
+      }
+      const tipo = String(resposta.headers['content-type'] || '');
+      const ehM3u8 = /mpegurl/i.test(tipo) || /\.m3u8(\?|$)/i.test(urlAtual);
+      if (ehM3u8 && status >= 200 && status < 300) {
+        const partes = []; let total = 0;
+        resposta.on('data', parte => { total += parte.length; if (total <= 8 * 1024 * 1024) partes.push(parte); });
+        resposta.on('end', () => {
+          if (res.headersSent) return;
+          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-cache' });
+          res.end(req.method === 'HEAD' ? undefined
+            : reescreverM3u8(Buffer.concat(partes).toString('utf8'), urlAtual, cfg));
+        });
+        resposta.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+        return;
+      }
+      const saida = {};
+      for (const nome of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+        if (resposta.headers[nome]) saida[nome] = resposta.headers[nome];
+      }
+      if (!saida['accept-ranges']) saida['accept-ranges'] = 'bytes';
+      res.writeHead(status, saida);
+      if (req.method === 'HEAD') { resposta.resume(); return res.end(); }
+      resposta.pipe(res);
+      resposta.on('error', () => res.destroy());
+    });
+    pedido.setTimeout(30000, () => pedido.destroy(new Error('tempo esgotado')));
+    pedido.on('error', () => { if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' }); res.end('origem indisponível'); });
+    req.on('close', () => pedido.destroy());
+  };
+  buscar(alvo, 0);
+}
+
 
 // ---- Base mesclada de canais ----
 function normalizar(valor) {
@@ -204,7 +315,7 @@ function variantesStream(nomeFonte, id) {
 
 const manifest = {
   id: 'com.gu1madara.tv',
-  version: '2.0.3',
+  version: '2.1.0',
   name: 'Gu1MaDara TV',
   logo: 'https://raw.githubusercontent.com/jgmamachado-svg/gu1madara-tv/refs/heads/main/3691b3fb-b337-41f9-9780-513012a5f135.png',
   description: 'Canais de televisão ao vivo Gu1MaDara, nos servidores GREEN, ATMOS e INFINITY.',
@@ -282,8 +393,8 @@ builder.defineStreamHandler(async (args) => {
       for (const variante of variantesStream(fonte[0], fonte[1])) {
         streams.push({
           name: 'Gu1MaDara TV',
-          title: rotulo + ' • ' + variante.rotulo + '\n' + (fonte[2] || canal.nome),
-          url: variante.url,
+          title: rotulo + ' • ' + variante.rotulo + ((configPessoal() || {}).web ? ' • Web' : '') + '\n' + (fonte[2] || canal.nome),
+          url: urlMascarada(variante.url),
           behaviorHints: { notWebReady: false, filename: (fonte[2] || canal.nome) + '.' + variante.ext }
         });
       }
@@ -312,7 +423,7 @@ app.get('/health', (_req, res) => {
     status: 'ok', addon: 'Gu1MaDara TV', versao: manifest.version,
     totalCanais: canais.length, fontes: contagemFontes, grupos: GRUPOS.length,
     compartilhado: Object.fromEntries(NOMES.map(n => [n, !!SERVIDORES[n].cred])),
-    modosPessoais: ['comum', 'plus', 'prime', 'elite-prime'],
+    modosPessoais: ['comum', 'plus', 'prime', 'elite-prime'], mascaraWeb: 'piloto-link-web:1',
     definicaoCategorias: 'comum=so-INFINITY-do-cliente, plus=so-ATMOS/GREEN-do-cliente-sem-bonus, prime=grupo+beneficios, elite-prime=3-logins-proprios-sem-bonus, legado/prime-antigo=prime, plus/comum-antigos=so-fonte',
     memoriaMB: Math.round(process.memoryUsage().rss / 1048576)
   });
@@ -323,13 +434,20 @@ app.use((req, res, next) => {
   if (!m) return next();
   const cfg = decodificarPessoal(m[1]);
   if (!cfg) return res.status(404).json({ err: 'link pessoal inválido' });
+  cfg.codigo = m[1];
+  cfg.origem = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim() +
+    '://' + String(req.headers['x-forwarded-host'] || req.headers.host || '');
   const resto = m[2] || '/manifest.json';
+  if (resto.startsWith('/proxy/') || resto.startsWith('/proxy?')) {
+    if (!cfg.web) return res.status(404).json({ err: 'máscara web desligada' });
+    return servirMascara(req, res, cfg, resto);
+  }
   if (resto === '/manifest.json' || resto.startsWith('/manifest.json?')) {
     const rotuloTier = cfg.tier === 'comum' ? 'Comum'
       : cfg.tier === 'plus' ? 'Plus'
       : cfg.tier === 'elite-prime' ? 'Elite Prime' : 'Prime';
     const servidoresCatalogo = cfg.tier === 'comum' || cfg.tier === 'plus' ? [cfg.servidor] : ['ATMOS', 'GREEN', 'INFINITY'];
-    return res.json({ ...manifest, catalogs: servidoresCatalogo.map(catalogoServidor), id: manifest.id + '.pessoal', name: manifest.name + ' • ' + rotuloTier,
+    return res.json({ ...manifest, catalogs: servidoresCatalogo.map(catalogoServidor), id: manifest.id + '.pessoal', name: manifest.name + ' • ' + rotuloTier + (cfg.web ? ' • Web' : ''),
       description: cfg.tier === 'elite-prime'
         ? 'Canais ao vivo Gu1MaDara Elite Prime: fontes próprias ATMOS, GREEN e INFINITY, com seus logins nos três servidores, sem bônus compartilhado.'
         : cfg.tier === 'prime'
