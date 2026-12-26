@@ -163,7 +163,7 @@ function urlStream(nomeFonte, id) {
 
 const manifest = {
   id: 'com.gu1madara.tv',
-  version: '2.0.0',
+  version: '2.0.1',
   name: 'Gu1MaDara TV',
   logo: 'https://raw.githubusercontent.com/jgmamachado-svg/gu1madara-tv/refs/heads/main/3691b3fb-b337-41f9-9780-513012a5f135.png',
   description: 'Canais de televisão ao vivo Gu1MaDara, nos servidores GREEN, ATMOS e INFINITY.',
