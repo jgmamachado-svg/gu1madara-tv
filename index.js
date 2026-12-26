@@ -130,9 +130,14 @@ const porId = new Map(canais.map(c => [c.id, c]));
 console.log('Canais mesclados:', canais.length, contagemFontes, 'grupos:', GRUPOS.length);
 
 function fontesVisiveis(canal) {
-  if (!ehSoFonte()) return canal.fontes;
+  // Só fonte jogável: Prime/geral sem variáveis M3U_URL* no Render não
+  // gera URL de benefício, então canal só GREEN/INFINITY não aparece
+  // como se tocasse (26/12: só ATMOS reproduzia). Com as variáveis
+  // coladas, os benefícios voltam sozinhos ao catálogo.
+  const jogaveis = canal.fontes.filter(f => credParaFonte(f[0]));
+  if (!ehSoFonte()) return jogaveis;
   const cfg = configPessoal();
-  return canal.fontes.filter(f => f[0] === cfg.servidor);
+  return jogaveis.filter(f => f[0] === cfg.servidor);
 }
 function ordenarFontes(fontes) {
   const cfg = configPessoal();
@@ -160,10 +165,34 @@ function urlStream(nomeFonte, id) {
     encodeURIComponent(cred.username) + '/' +
     encodeURIComponent(cred.password) + '/' + id + '.m3u8';
 }
+// Variantes de formato por servidor (26/12: ATMOS https .m3u8 toca;
+// GREEN/INFINITY em http .m3u8 não tocavam no TUVORA/Nuvio).
+// GREEN aceita TLS no host, então https .m3u8 primeiro; INFINITY não
+// aceita https, vai .ts (formato ao vivo clássico do Xtream) e depois
+// .m3u8. José testa e a que tocar vira a única depois.
+function variantesStream(nomeFonte, id) {
+  const cred = credParaFonte(nomeFonte);
+  if (!cred) return [];
+  const caminho = '/live/' + encodeURIComponent(cred.username) + '/' +
+    encodeURIComponent(cred.password) + '/' + id;
+  const hostname = String(cred.host).split(':')[0];
+  const variantes = [];
+  if (nomeFonte === 'GREEN') {
+    variantes.push({ rotulo: 'HLS seguro', ext: 'm3u8', url: 'https://' + hostname + caminho + '.m3u8' });
+    variantes.push({ rotulo: 'TS', ext: 'ts', url: 'http://' + cred.host + caminho + '.ts' });
+    variantes.push({ rotulo: 'HLS', ext: 'm3u8', url: 'http://' + cred.host + caminho + '.m3u8' });
+  } else if (nomeFonte === 'INFINITY') {
+    variantes.push({ rotulo: 'TS', ext: 'ts', url: 'http://' + cred.host + caminho + '.ts' });
+    variantes.push({ rotulo: 'HLS', ext: 'm3u8', url: 'http://' + cred.host + caminho + '.m3u8' });
+  } else {
+    variantes.push({ rotulo: 'HLS', ext: 'm3u8', url: urlStream(nomeFonte, id) });
+  }
+  return variantes.filter((v, i) => variantes.findIndex(o => o.url === v.url) === i);
+}
 
 const manifest = {
   id: 'com.gu1madara.tv',
-  version: '2.0.1',
+  version: '2.0.2',
   name: 'Gu1MaDara TV',
   logo: 'https://raw.githubusercontent.com/jgmamachado-svg/gu1madara-tv/refs/heads/main/3691b3fb-b337-41f9-9780-513012a5f135.png',
   description: 'Canais de televisão ao vivo Gu1MaDara, nos servidores GREEN, ATMOS e INFINITY.',
@@ -247,15 +276,15 @@ builder.defineStreamHandler(async (args) => {
     if (!canal) return { streams: [] };
     const streams = [];
     for (const fonte of ordenarFontes(fontesVisiveis(canal))) {
-      const url = urlStream(fonte[0], fonte[1]);
-      if (!url) continue;
       const rotulo = fonte[0] + (loginProprio(fonte[0]) ? ' • sua fonte' : '');
-      streams.push({
-        name: 'Gu1MaDara TV',
-        title: rotulo + '\n' + (fonte[2] || canal.nome),
-        url,
-        behaviorHints: { notWebReady: false, filename: (fonte[2] || canal.nome) + '.m3u8' }
-      });
+      for (const variante of variantesStream(fonte[0], fonte[1])) {
+        streams.push({
+          name: 'Gu1MaDara TV',
+          title: rotulo + ' • ' + variante.rotulo + '\n' + (fonte[2] || canal.nome),
+          url: variante.url,
+          behaviorHints: { notWebReady: false, filename: (fonte[2] || canal.nome) + '.' + variante.ext }
+        });
+      }
     }
     return { streams };
   } catch (erro) {
